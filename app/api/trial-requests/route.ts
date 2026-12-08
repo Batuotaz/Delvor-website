@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -36,6 +36,11 @@ const requestSchema = z.object({
   companyWebsite: z.string().max(0).optional(),
 });
 
+const webhookResponseSchema = z.object({
+  success: z.literal(true),
+  status: z.literal("accepted"),
+});
+
 const attempts = new Map<string, { count: number; resetAt: number }>();
 
 function allowed(ip: string) {
@@ -48,10 +53,6 @@ function allowed(ip: string) {
   if (current.count >= 5) return false;
   current.count += 1;
   return true;
-}
-
-function signature(payload: string, timestamp: string, secret: string) {
-  return createHmac("sha256", secret).update(timestamp + "." + payload).digest("hex");
 }
 
 export async function POST(request: Request) {
@@ -82,13 +83,24 @@ export async function POST(request: Request) {
 
   const requestId = randomUUID();
   const payload = JSON.stringify({ event: "trial_request.created", requestType: "maps_audit", requestId, receivedAt: new Date().toISOString(), request: parsed.data });
-  const timestamp = Math.floor(Date.now() / 1000).toString();
-  const signed = signature(payload, timestamp, webhookSecret);
   try {
-    const response = await fetch(parsedWebhook, { method: "POST", headers: { "content-type": "application/json", "x-delvor-timestamp": timestamp, "x-delvor-signature": "sha256=" + signed, "x-delvor-request-id": requestId }, body: payload, signal: AbortSignal.timeout(8000), cache: "no-store", redirect: "error" });
-    if (response.ok) return NextResponse.json({ message: "Your audit request was received for review." }, { status: 202 });
+    const response = await fetch(parsedWebhook, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-delvor-secret": webhookSecret,
+        "x-delvor-request-id": requestId,
+      },
+      body: payload,
+      signal: AbortSignal.timeout(20_000),
+      cache: "no-store",
+      redirect: "error",
+    });
+    if (response.ok && webhookResponseSchema.safeParse(await response.json()).success) {
+      return NextResponse.json({ message: "Your audit request was received for review." }, { status: 202 });
+    }
   } catch {
-    // Return the same delivery error for connection failures and upstream rejection.
+    // Return the same delivery error for connection failures and invalid upstream responses.
   }
   return NextResponse.json({ message: "We couldn’t confirm delivery of your audit request. You can try again or email us." }, { status: 502 });
 }
